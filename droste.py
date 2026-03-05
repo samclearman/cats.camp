@@ -72,12 +72,11 @@ def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
         px_max = W / 2.0 + s_k * (W - fx)
         py_max = H / 2.0 + s_k * (H - fy)
 
-        # Clip to output viewport, inset by a few pixels to hide SVG edge artifacts
-        border = max(1, int(math.ceil(s_k * 2)))
-        vp_x1 = int(max(0, math.floor(px_min) + border))
-        vp_y1 = int(max(0, math.floor(py_min) + border))
-        vp_x2 = int(min(W, math.ceil(px_max) - border))
-        vp_y2 = int(min(H, math.ceil(py_max) - border))
+        # Clip to output viewport
+        vp_x1 = int(max(0, math.floor(px_min)))
+        vp_y1 = int(max(0, math.floor(py_min)))
+        vp_x2 = int(min(W, math.ceil(px_max)))
+        vp_y2 = int(min(H, math.ceil(py_max)))
 
         vp_w = vp_x2 - vp_x1
         vp_h = vp_y2 - vp_y1
@@ -106,7 +105,7 @@ def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
 
         # Composite onto white background then convert to BGR
         if pil_img.mode == "RGBA":
-            bg = Image.new("RGBA", pil_img.size, (255, 255, 255, 255))
+            bg = Image.new("RGBA", pil_img.size, (0, 0, 0, 255))
             pil_img = Image.alpha_composite(bg, pil_img)
         level_bgr = np.array(pil_img.convert("RGB"))[:, :, ::-1]
 
