@@ -2,7 +2,7 @@
 """Generate a looping Droste effect zoom video from an image or SVG.
 
 The image is assumed to contain a self-similar copy of itself at a given point,
-scaled to fit within a 1x1 pixel box. The video zooms into that point,
+scaled to fit within a specified region. The video zooms into that point,
 revealing the recursive copy, and loops seamlessly.
 
 SVG inputs are re-rasterized at each zoom level for crisp vector output.
@@ -23,54 +23,61 @@ if sys.platform == "darwin" and os.path.isdir("/opt/homebrew/lib"):
                           "/opt/homebrew/lib:" + os.environ.get("DYLD_LIBRARY_PATH", ""))
 
 
-def compute_zoom_params(cx, cy, W, H):
-    """Compute scale factor and fixed point for the Droste recursion."""
-    S = float(max(W, H))
-    fx = (cx - W / (2.0 * S)) * S / (S - 1.0)
-    fy = (cy - H / (2.0 * S)) * S / (S - 1.0)
-    return S, fx, fy
+def compute_zoom_params(cx, cy, W, H, iw, ih):
+    """Compute per-axis scale factors and fixed point for the Droste recursion."""
+    S_x = float(W) / iw
+    S_y = float(H) / ih
+    fx = (cx - iw / 2.0) * S_x / (S_x - 1.0)
+    fy = (cy - ih / 2.0) * S_y / (S_y - 1.0)
+    return S_x, S_y, fx, fy
 
 
-def compute_levels(t, z, S, W, H):
-    """Return list of viewport scales for visible recursion levels (outer to inner)."""
+def compute_levels(t, S_x, S_y, fx, fy, cx, cy, W, H):
+    """Return list of (sx, sy, tx, ty) affine params for visible levels."""
+    z_x = S_x ** t
+    z_y = S_y ** t
+
+    # Camera linearly pans from image center to (cx, cy)
+    cam_x = W / 2.0 + (cx - W / 2.0) * t
+    cam_y = H / 2.0 + (cy - H / 2.0) * t
+
+    log_S = math.log(max(S_x, S_y, 1.01))
+    k_max = int(math.ceil(t + math.log(2 * max(W, H)) / log_S)) + 1
+    k_primary = int(math.floor(t))
+
     levels = []
-    k_center = int(round(t))
-    for k in range(k_center - 3, k_center + 5):
-        s_k = z / (S ** k)
-        if s_k * max(W, H) < 0.5:
+    for k in range(k_primary, k_max + 1):
+        sx = S_x ** (t - k)
+        sy = S_y ** (t - k)
+        if max(sx * W, sy * H) < 0.5:
             continue
-        if s_k > S * 2:
-            continue
-        levels.append(s_k)
+        # Affine: px = sx*u + tx, py = sy*v + ty
+        tx = fx * (z_x - sx) - cam_x * z_x + W / 2.0
+        ty = fy * (z_y - sy) - cam_y * z_y + H / 2.0
+        levels.append((sx, sy, tx, ty))
     return levels
 
 
-def render_raster_frame(img, frame, levels, fx, fy, W, H):
+def render_raster_frame(img, frame, levels, W, H):
     """Render one frame using OpenCV warpAffine (raster path)."""
-    for s_k in levels:
-        M = np.array([
-            [s_k, 0, W / 2.0 - s_k * fx],
-            [0, s_k, H / 2.0 - s_k * fy],
-        ], dtype=np.float64)
+    for sx, sy, tx, ty in levels:
+        M = np.array([[sx, 0, tx], [0, sy, ty]], dtype=np.float64)
         cv2.warpAffine(img, M, (W, H), dst=frame,
                        flags=cv2.INTER_LINEAR,
                        borderMode=cv2.BORDER_TRANSPARENT)
 
 
-def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
-                     vb_x, vb_y, vb_w, vb_h, px2svg_x, px2svg_y):
+def render_svg_frame(svg_root, frame, levels, W, H,
+                     vb_x, vb_y, px2svg_x, px2svg_y):
     """Render one frame by re-rasterizing the SVG at each level (vector path)."""
     import cairosvg
 
-    fx_svg = vb_x + fx * px2svg_x
-    fy_svg = vb_y + fy * px2svg_y
-
-    for s_k in levels:
+    for sx, sy, tx, ty in levels:
         # Viewport bounds of this level in pixel space
-        px_min = W / 2.0 - s_k * fx
-        py_min = H / 2.0 - s_k * fy
-        px_max = W / 2.0 + s_k * (W - fx)
-        py_max = H / 2.0 + s_k * (H - fy)
+        px_min = tx
+        py_min = ty
+        px_max = sx * W + tx
+        py_max = sy * H + ty
 
         # Clip to output viewport
         vp_x1 = int(max(0, math.floor(px_min)))
@@ -84,10 +91,10 @@ def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
             continue
 
         # Corresponding SVG user-coordinate region
-        new_vb_x = fx_svg + (vp_x1 - W / 2.0) / s_k * px2svg_x
-        new_vb_y = fy_svg + (vp_y1 - H / 2.0) / s_k * px2svg_y
-        new_vb_w = vp_w / s_k * px2svg_x
-        new_vb_h = vp_h / s_k * px2svg_y
+        new_vb_x = vb_x + (vp_x1 - tx) / sx * px2svg_x
+        new_vb_y = vb_y + (vp_y1 - ty) / sy * px2svg_y
+        new_vb_w = vp_w / sx * px2svg_x
+        new_vb_h = vp_h / sy * px2svg_y
 
         # Set viewBox to render only the visible portion at viewport resolution
         svg_root.set("viewBox", f"{new_vb_x} {new_vb_y} {new_vb_w} {new_vb_h}")
@@ -103,7 +110,7 @@ def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
         from PIL import Image
         pil_img = Image.open(io.BytesIO(png_bytes))
 
-        # Composite onto white background then convert to BGR
+        # Composite onto black background then convert to BGR
         if pil_img.mode == "RGBA":
             bg = Image.new("RGBA", pil_img.size, (0, 0, 0, 255))
             pil_img = Image.alpha_composite(bg, pil_img)
@@ -116,8 +123,10 @@ def render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
 def main():
     p = argparse.ArgumentParser(description="Generate a looping Droste effect zoom video.")
     p.add_argument("image", help="Input image or SVG path")
-    p.add_argument("x", type=float, help="X pixel coordinate of zoom center")
-    p.add_argument("y", type=float, help="Y pixel coordinate of zoom center")
+    p.add_argument("x", type=float, help="X pixel coordinate of inner copy left edge")
+    p.add_argument("y", type=float, help="Y pixel coordinate of inner copy top edge")
+    p.add_argument("width", type=float, help="Width of inner copy region in pixels")
+    p.add_argument("height", type=float, help="Height of inner copy region in pixels")
     p.add_argument("-o", "--output", default="droste.mp4", help="Output video (default: droste.mp4)")
     p.add_argument("-n", "--frames", type=int, default=300, help="Frames per loop (default: 300)")
     p.add_argument("--loops", type=int, default=1, help="Loop repetitions (default: 1)")
@@ -129,16 +138,13 @@ def main():
     if is_svg:
         import cairosvg
 
-        # Register namespaces to prevent ns0: prefix mangling
         ET.register_namespace("", "http://www.w3.org/2000/svg")
         ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
 
-        # Get pixel dimensions via a test render (handles all unit types correctly)
         test_png = cairosvg.svg2png(url=args.image)
         test_img = cv2.imdecode(np.frombuffer(test_png, np.uint8), cv2.IMREAD_UNCHANGED)
         H, W = test_img.shape[:2]
 
-        # Parse SVG to get viewBox for coordinate mapping
         etree = ET.parse(args.image)
         svg_root = etree.getroot()
         vb_str = svg_root.get("viewBox")
@@ -147,10 +153,8 @@ def main():
         else:
             vb_x, vb_y, vb_w, vb_h = 0.0, 0.0, float(W), float(H)
 
-        # Pixel-to-SVG-user-coordinate conversion
         px2svg_x = vb_w / W
         px2svg_y = vb_h / H
-
         img = None
     else:
         img = cv2.imread(args.image)
@@ -160,18 +164,22 @@ def main():
         H, W = img.shape[:2]
         svg_root = None
 
-    cx, cy = args.x, args.y
+    iw, ih = args.width, args.height
+    cx, cy = args.x + iw / 2.0, args.y + ih / 2.0
+
     if not (0 < cx < W - 1 and 0 < cy < H - 1):
         print(f"Error: ({cx},{cy}) outside bounds ({W}x{H})", file=sys.stderr)
         sys.exit(1)
+    if iw >= W or ih >= H:
+        print(f"Error: inner region ({iw}x{ih}) must be smaller than image ({W}x{H})", file=sys.stderr)
+        sys.exit(1)
 
-    S, fx, fy = compute_zoom_params(cx, cy, W, H)
+    S_x, S_y, fx, fy = compute_zoom_params(cx, cy, W, H, iw, ih)
 
     kind = "SVG" if is_svg else "Image"
     print(f"{kind}: {W}x{H}")
-    print(f"Zoom point: ({cx}, {cy})")
-    print(f"Fixed point: ({fx:.1f}, {fy:.1f})")
-    print(f"Scale factor: {S:.0f}x per cycle")
+    print(f"Zoom point: ({cx}, {cy}), inner region: {iw}x{ih}")
+    print(f"Scale factor: {S_x:.1f}x (horizontal), {S_y:.1f}x (vertical) per cycle")
     duration = args.frames / args.fps
     print(f"Duration: {duration:.1f}s per loop ({args.frames} frames @ {args.fps} fps)")
 
@@ -185,16 +193,15 @@ def main():
 
     for i in range(total):
         t = (i % args.frames) / args.frames
-        z = S ** t
 
-        levels = compute_levels(t, z, S, W, H)
+        levels = compute_levels(t, S_x, S_y, fx, fy, cx, cy, W, H)
         frame = np.zeros((H, W, 3), dtype=np.uint8)
 
         if is_svg:
-            render_svg_frame(svg_root, frame, levels, fx, fy, W, H,
-                             vb_x, vb_y, vb_w, vb_h, px2svg_x, px2svg_y)
+            render_svg_frame(svg_root, frame, levels, W, H,
+                             vb_x, vb_y, px2svg_x, px2svg_y)
         else:
-            render_raster_frame(img, frame, levels, fx, fy, W, H)
+            render_raster_frame(img, frame, levels, W, H)
 
         out.write(frame)
 
