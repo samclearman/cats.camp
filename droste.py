@@ -23,38 +23,56 @@ if sys.platform == "darwin" and os.path.isdir("/opt/homebrew/lib"):
                           "/opt/homebrew/lib:" + os.environ.get("DYLD_LIBRARY_PATH", ""))
 
 
-def compute_zoom_params(cx, cy, W, H, iw, ih):
-    """Compute per-axis scale factors and fixed point for the Droste recursion."""
-    S_x = float(W) / iw
-    S_y = float(H) / ih
-    fx = (cx - iw / 2.0) * S_x / (S_x - 1.0)
-    fy = (cy - ih / 2.0) * S_y / (S_y - 1.0)
-    return S_x, S_y, fx, fy
+def compute_levels(t, S_x, S_y, x, y, W, H):
+    """Return list of (sx, sy, tx, ty) affine params for visible levels.
 
+    All four corners of the inner copy follow straight lines from their
+    starting positions to the viewport corners as t goes from 0 to 1:
+        top-left:     (x, y)         -> (0, 0)
+        top-right:    (x+iw, y)      -> (W, 0)
+        bottom-left:  (x, y+ih)      -> (0, H)
+        bottom-right: (x+iw, y+ih)   -> (W, H)
+    All other levels follow from the recursive embedding relationship.
+    """
+    iw = W / S_x
+    ih = H / S_y
 
-def compute_levels(t, S_x, S_y, fx, fy, cx, cy, W, H):
-    """Return list of (sx, sy, tx, ty) affine params for visible levels."""
-    z_x = S_x ** t
-    z_y = S_y ** t
+    # Exponential easing: corners follow straight lines but at exponential rate
+    e_x = (S_x ** t - 1.0) / (S_x - 1.0) if S_x > 1.0 else t
+    e_y = (S_y ** t - 1.0) / (S_y - 1.0) if S_y > 1.0 else t
 
-    # Camera linearly pans from image center to (cx, cy)
-    cam_x = W / 2.0 + (cx - W / 2.0) * t
-    cam_y = H / 2.0 + (cy - H / 2.0) * t
+    # Level 1 (the inner copy) — all four corners move exponentially
+    # along straight lines from starting positions to viewport corners
+    sx_1 = (iw + (W - iw) * e_x) / W
+    sy_1 = (ih + (H - ih) * e_y) / H
+    tx_1 = x * (1.0 - e_x)
+    ty_1 = y * (1.0 - e_y)
 
+    # Level 0 from inverse recursion: tx_1 = sx_0 * x + tx_0
+    sx_0 = sx_1 * W / iw
+    sy_0 = sy_1 * H / ih
+    tx_0 = tx_1 - sx_0 * x
+    ty_0 = ty_1 - sy_0 * y
+
+    # Determine how many inner levels we need
     log_S = math.log(max(S_x, S_y, 1.01))
-    k_max = int(math.ceil(t + math.log(2 * max(W, H)) / log_S)) + 1
-    k_primary = int(math.floor(t))
+    k_max = int(math.ceil(math.log(2 * max(W, H)) / log_S)) + 2
 
+    # Build all levels iteratively using recursion:
+    # sx_{k+1} = sx_k * iw/W, tx_{k+1} = sx_k * x + tx_k
     levels = []
-    for k in range(k_primary, k_max + 1):
-        sx = S_x ** (t - k)
-        sy = S_y ** (t - k)
-        if max(sx * W, sy * H) < 0.5:
-            continue
-        # Affine: px = sx*u + tx, py = sy*v + ty
-        tx = fx * (z_x - sx) - cam_x * z_x + W / 2.0
-        ty = fy * (z_y - sy) - cam_y * z_y + H / 2.0
-        levels.append((sx, sy, tx, ty))
+    sx_cur, sy_cur = sx_0, sy_0
+    tx_cur, ty_cur = tx_0, ty_0
+
+    for k in range(0, k_max + 1):
+        if max(sx_cur * W, sy_cur * H) < 0.5:
+            break
+        levels.append((sx_cur, sy_cur, tx_cur, ty_cur))
+        tx_cur = sx_cur * x + tx_cur
+        ty_cur = sy_cur * y + ty_cur
+        sx_cur = sx_cur * iw / W
+        sy_cur = sy_cur * ih / H
+
     return levels
 
 
@@ -164,21 +182,23 @@ def main():
         H, W = img.shape[:2]
         svg_root = None
 
+    x, y = args.x, args.y
     iw, ih = args.width, args.height
-    cx, cy = args.x + iw / 2.0, args.y + ih / 2.0
+    S_x = float(W) / iw
+    S_y = float(H) / ih
 
-    if not (0 < cx < W - 1 and 0 < cy < H - 1):
-        print(f"Error: ({cx},{cy}) outside bounds ({W}x{H})", file=sys.stderr)
+    if not (0 < x + iw < W and 0 < y + ih < H):
+        print(f"Error: inner region at ({x},{y}) size ({iw}x{ih}) outside bounds ({W}x{H})",
+              file=sys.stderr)
         sys.exit(1)
     if iw >= W or ih >= H:
-        print(f"Error: inner region ({iw}x{ih}) must be smaller than image ({W}x{H})", file=sys.stderr)
+        print(f"Error: inner region ({iw}x{ih}) must be smaller than image ({W}x{H})",
+              file=sys.stderr)
         sys.exit(1)
-
-    S_x, S_y, fx, fy = compute_zoom_params(cx, cy, W, H, iw, ih)
 
     kind = "SVG" if is_svg else "Image"
     print(f"{kind}: {W}x{H}")
-    print(f"Zoom point: ({cx}, {cy}), inner region: {iw}x{ih}")
+    print(f"Inner copy: top-left ({x}, {y}), size {iw}x{ih}")
     print(f"Scale factor: {S_x:.1f}x (horizontal), {S_y:.1f}x (vertical) per cycle")
     duration = args.frames / args.fps
     print(f"Duration: {duration:.1f}s per loop ({args.frames} frames @ {args.fps} fps)")
@@ -194,7 +214,7 @@ def main():
     for i in range(total):
         t = (i % args.frames) / args.frames
 
-        levels = compute_levels(t, S_x, S_y, fx, fy, cx, cy, W, H)
+        levels = compute_levels(t, S_x, S_y, x, y, W, H)
         frame = np.zeros((H, W, 3), dtype=np.uint8)
 
         if is_svg:
